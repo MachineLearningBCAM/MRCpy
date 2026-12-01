@@ -8,6 +8,7 @@ from sklearn.preprocessing import MinMaxScaler
 # Import the dataset
 from MRCpy import AMRC
 from MRCpy.datasets import load_iris, load_usenet2
+from MRCpy.phi import BasePhi
 
 
 def _load(loader):
@@ -80,21 +81,36 @@ class TestAMRC(unittest.TestCase):
         for loader in [load_usenet2, load_iris]:
             clf, x = self._stream(loader, 'linear', False)
             K = clf.n_classes
+            # Linear one-hot mapping, without intercept as in clf
+            phi = BasePhi(n_classes=K, fit_intercept=False, one_hot=True)
+            phi.fit(x.reshape((1, -1)))
             Psi = clf.params_['Psi']
             F_full = np.zeros((len(clf.params_['F_inst']), len(clf.mu)))
             for r, (i, mask) in enumerate(zip(clf.params_['F_inst'],
                                               clf.params_['F_mask'])):
-                M = clf.phi.eval_xy(np.tile(Psi[[i]], (K, 1)),
-                                    np.arange(K))
+                M = phi.eval_xy(np.tile(Psi[[i]], (K, 1)), np.arange(K))
                 F_full[r] = M[mask].sum(axis=0) / mask.sum()
             h = -1 / clf.params_['F_mask'].sum(axis=1)
             np.testing.assert_allclose(clf._varphi_rows(clf.mu),
                                        (F_full @ clf.mu)[:, 0] + h)
 
-            M = clf.phi.eval_xy(np.tile(x, (K, 1)), np.arange(K))
+            M = phi.eval_xy(np.tile(x, (K, 1)), np.arange(K))
             c = np.maximum((M @ clf.mu)[:, 0] - clf.varphi, 0)
             proba = c / c.sum() if c.sum() > 0 else np.full(K, 1 / K)
             np.testing.assert_allclose(clf.predict_proba(x), proba)
+
+    def test_one_hot_ignored(self):
+        # AMRC does not use the one-hot mapping: one_hot has no effect.
+        X, y = _load(load_usenet2)
+        clfs = [AMRC(n_classes=2, one_hot=one_hot, N=10, max_iters=50)
+                for one_hot in [True, False]]
+        for clf in clfs:
+            for i in range(10):
+                clf.fit(X[i, :], y[i])
+        np.testing.assert_array_equal(clfs[0].mu, clfs[1].mu)
+        self.assertEqual(clfs[0].mu.shape, (2 * X.shape[1], 1))
+        self.assertEqual(clfs[0].get_upper_bound(),
+                         clfs[1].get_upper_bound())
 
     def test_upper_bound_at_mu(self):
         # The upper bound and varphi correspond to the returned mu.

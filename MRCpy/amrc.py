@@ -239,10 +239,6 @@ class AMRC(BaseMRC):
         self.p = np.zeros((self.n_classes, self.W))
         self.sample_counter = 0
         self.params_ = {}
-        if 'one_hot' in phi_kwargs and not phi_kwargs['one_hot']:
-            raise ValueError('AMRC does not support one_hot=False')
-        else:
-            phi_kwargs['one_hot'] = True
         if loss != '0-1':
             raise ValueError('AMRC only support loss=0-1')
         super().__init__(loss=loss,
@@ -251,17 +247,22 @@ class AMRC(BaseMRC):
                          fit_intercept=fit_intercept,
                          phi=phi, **phi_kwargs)
 
-    def tracking(self, feature, y, p, s):
+    def tracking(self, psi, y, p, s):
         '''
         Track uncertainty sets over time.
 
         This function obtains mean vector estimates and confidence vectors
         by updating the Kalman filter state with a new observation.
+        The components are ordered by label blocks: component
+        :math:`i = k d + j` corresponds to feature :math:`j` of label
+        :math:`k`, and its observation is the component of
+        :math:`\\Phi(x, y)`, i.e., :math:`\\psi_j(x)` if :math:`k = y`
+        and 0 otherwise.
 
         Parameters
         ----------
-        feature : `array`-like of shape (1, `m`)
-            Feature vector for the current sample.
+        psi : `array`-like of shape (1, `d`)
+            Features :math:`\\psi(x)` of the current sample.
 
         y : `int`
             Label of the current sample.
@@ -300,12 +301,16 @@ class AMRC(BaseMRC):
         e1 = np.zeros((1, self.order + 1))
         e1[0, 0] = 1
 
-        m = len(feature[0])
         n_classes = len(p)
-        d = m // n_classes
+        d = psi.shape[1]
+        m = n_classes * d
         alpha = 0.3
         tau_ = np.zeros((m, 1))
         lambda_ = np.zeros((m, 1))
+
+        def obs(i):
+            # Component i of Phi(x, y)
+            return psi[0, i % d] if i // d == y else 0.
 
         def gain(i):
             # Update of the noise variance R and Kalman gain of feature i
@@ -319,15 +324,14 @@ class AMRC(BaseMRC):
             return a / b
 
         def observe(i, K):
-            # Kalman update of feature i with the observation feature[0, i]
-            # and gain K
-            innovation = feature[0, i] - eta[0, i]
+            # Kalman update of feature i with its observation and gain K
+            innovation = obs(i) - eta[0, i]
             eta0[:, i] = eta[:, i] + np.transpose(K[:] * innovation)
             Sigma0[i, :, :] = np.dot((np.identity(self.order + 1) -
                                       np.dot(K, e1)), Sigma[i, :, :])
             Q[i, :, :] = alpha * Q[i, :, :] + (1 - alpha) * \
                 np.dot(innovation * innovation * K, np.transpose(K))
-            epsilon[i] = feature[0, i] - eta0[0, i]
+            epsilon[i] = obs(i) - eta0[0, i]
 
         def predict(i):
             # Prediction step of feature i
@@ -644,12 +648,16 @@ class AMRC(BaseMRC):
             # Each time we call phi.fit the random weights in random fourier
             # featurees change
             self.phi.fit(x.reshape((1, -1)), [y])
-            m = self.phi.len_
+
+            # Length m = n_classes * d of the parameters, one block of
+            # length d (number of features psi(x)) per label
+            d = self.compute_features(x.reshape((1, -1))).shape[1]
+            m = self.n_classes * d
 
             # Initialize classifier parameter, upper bounds vector, and matrix
             # and vector that are used to obtain local approximations of
             # varphi function
-            self.params_['Psi'] = np.zeros((0, m // self.n_classes))
+            self.params_['Psi'] = np.zeros((0, d))
             self.params_['F_inst'] = np.zeros(0, dtype=int)
             self.params_['F_mask'] = np.zeros((0, self.n_classes),
                                               dtype=bool)
@@ -677,15 +685,12 @@ class AMRC(BaseMRC):
             else:
                 s[i] = 0
 
-        # Feature vector Phi(x, y): psi(x) in the block of label y
+        # Features psi(x) of the instance
         psi = self.compute_features(x.reshape((1, -1)))
-        feature = np.zeros((self.n_classes, psi.shape[1]))
-        feature[y, :] = psi[0, :]
-        feature = feature.reshape((1, -1))
 
         # Update mean vector estimate and confidence vector
         tau_, lambda_, params_ = \
-            self.tracking(feature, y, self.p[:, sample_idx], s)
+            self.tracking(psi, y, self.p[:, sample_idx], s)
 
         self.params_ = {**self.params_, **params_}
 
