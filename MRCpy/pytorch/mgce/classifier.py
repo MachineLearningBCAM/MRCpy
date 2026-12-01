@@ -27,7 +27,7 @@ from .loss import mgce_loss
 
 # Import sklearn utilities for validation
 from sklearn.utils import check_array
-from sklearn.utils.validation import check_is_fitted
+from sklearn.exceptions import NotFittedError
 
 # Import optional dependencies with fallback
 try:
@@ -263,6 +263,17 @@ class mgce_clf():
         self.scheduler = scheduler
         self.model = model
         self.device = device
+
+    def _check_is_fitted(self):
+        """Raise a NotFittedError if the classifier has not been fitted.
+
+        sklearn's check_is_fitted requires a scikit-learn estimator
+        (BaseEstimator) since scikit-learn 1.8.
+        """
+        if not getattr(self, "is_fitted_", False):
+            raise NotFittedError(
+                "This mgce_clf instance is not fitted yet. Call 'fit' with "
+                "appropriate arguments before using this estimator.")
 
     def fit(self, train_dataloader, pretrained=False, grad_bound=5.0, n_epochs=100,
             verbose=True, validate=False, val_dataloader=None,
@@ -639,7 +650,7 @@ class mgce_clf():
         """
         # Validate input data format and check if model has been fitted
         X = check_array(X, accept_sparse=True)
-        check_is_fitted(self, "is_fitted_")
+        self._check_is_fitted()
 
         # Convert to tensor if needed and move to device
         if not isinstance(X, torch.Tensor):
@@ -771,7 +782,7 @@ class mgce_clf():
         if self.deterministic:
             # Validate input data format and check if model has been fitted
             X = check_array(X, accept_sparse=True)
-            check_is_fitted(self, "is_fitted_")
+            self._check_is_fitted()
 
             # Convert to tensor if needed and move to device
             if not isinstance(X, torch.Tensor):
@@ -836,7 +847,7 @@ class mgce_clf():
         """
         # Validate input and check if fitted
         X = check_array(X, accept_sparse=True)
-        check_is_fitted(self, "is_fitted_")
+        self._check_is_fitted()
 
         # Convert to tensor if needed and move to device
         if not isinstance(X, torch.Tensor):
