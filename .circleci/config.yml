@@ -3,7 +3,7 @@ version: 2.1
 jobs:
   style-test:
     docker:
-      - image: python:3.9
+      - image: python:3.11
     steps:
       - checkout
       - run:
@@ -41,7 +41,7 @@ jobs:
 
   docs-build:
     docker:
-      - image: cimg/python:3.9
+      - image: cimg/python:3.11
     steps:
       - checkout
       - run:
