@@ -298,75 +298,65 @@ class AMRC(BaseMRC):
         epsilon = self.params_['epsilon']
         Q = self.params_['Q']
         R = self.params_['R']
-        e1 = np.zeros((1, self.order + 1))
-        e1[0, 0] = 1
-
         n_classes = len(p)
         d = psi.shape[1]
         m = n_classes * d
         alpha = 0.3
-        tau_ = np.zeros((m, 1))
-        lambda_ = np.zeros((m, 1))
 
-        def obs(i):
-            # Component i of Phi(x, y)
-            return psi[0, i % d] if i // d == y else 0.
+        # Observations: the components of Phi(x, y), i.e., psi(x) in the
+        # block of label y and 0 elsewhere
+        obs = np.zeros(m)
+        obs[y * d:(y + 1) * d] = psi[0, :]
 
-        def gain(i):
-            # Update of the noise variance R and Kalman gain of feature i
-            aa = alpha * R[i, 0] + (1 - alpha) * \
-                (np.dot(epsilon[i], epsilon[i]) +
-                 np.dot(np.dot(e1, Sigma[i, :, :]), np.transpose(e1)))
-            R[i] = aa[0]
-            a = (np.dot(Sigma[i, :, :], np.transpose(e1)))
-            b = np.dot(np.dot(e1, Sigma[i, :, :]),
-                       np.transpose(e1)) + R[i, :]
-            return a / b
+        def gain(idx):
+            # Update of the noise variances R and Kalman gains of the
+            # components idx, of shape (len(idx), order + 1)
+            R[idx, 0] = alpha * R[idx, 0] + (1 - alpha) * \
+                (epsilon[idx, 0] ** 2 + Sigma[idx, 0, 0])
+            return Sigma[idx, :, 0] / (Sigma[idx, 0, 0] + R[idx, 0])[:, None]
 
-        def observe(i, K):
-            # Kalman update of feature i with its observation and gain K
-            innovation = obs(i) - eta[0, i]
-            eta0[:, i] = eta[:, i] + np.transpose(K[:] * innovation)
-            Sigma0[i, :, :] = np.dot((np.identity(self.order + 1) -
-                                      np.dot(K, e1)), Sigma[i, :, :])
-            Q[i, :, :] = alpha * Q[i, :, :] + (1 - alpha) * \
-                np.dot(innovation * innovation * K, np.transpose(K))
-            epsilon[i] = obs(i) - eta0[0, i]
-
-        def predict(i):
-            # Prediction step of feature i
-            eta[:, i] = np.dot(Ht, eta0[:, i])
-            Sigma[i, :, :] = np.dot(np.dot(Ht, Sigma0[i, :, :]),
-                                    np.transpose(Ht)) + Q[i, :, :]
+        def observe(idx, K):
+            # Kalman update of the components idx with gains K
+            innovation = obs[idx] - eta[0, idx]
+            eta0[:, idx] = eta[:, idx] + (K * innovation[:, None]).T
+            # (I - K e1) Sigma, with e1 = (1, 0, ..., 0)
+            Sigma0[idx] = Sigma[idx] - K[:, :, None] * Sigma[idx, None, 0, :]
+            Q[idx] = alpha * Q[idx] + (1 - alpha) * \
+                (innovation ** 2)[:, None, None] * \
+                (K[:, :, None] * K[:, None, :])
+            epsilon[idx, 0] = obs[idx] - eta0[0, idx]
 
         if self.unidimensional:
             # Unidimensional adaptation: a single rate of change, i.e., the
             # same gain (mean over components) for all the components, each
             # observing its component of Phi(x, y) (zero outside the block
             # of y)
-            K = np.mean([gain(i) for i in range(m)]) * \
-                np.ones((self.order + 1, 1))
-            for i in range(m):
-                observe(i, K)
-                predict(i)
-                tau_[i, 0] = (1 / n_classes) * eta[0, i]
-                lambda_[i, 0] = np.sqrt(Sigma[i, 0, 0])
+            idx = np.arange(m)
+            K = np.full((m, self.order + 1), np.mean(gain(idx)))
+            observe(idx, K)
         elif not self.unidimensional:
             # Only the block of label y is observed; the others are predicted
-            for i in range(m):
-                k = i // d
-                if k == y:
-                    observe(i, gain(i))
-                predict(i)
-                tau_[i, 0] = p[k] * eta[0, i]
-                lmb_eta = np.sqrt(Sigma[i, 0, 0])
-                lambda_[i, 0] = np.sqrt((lmb_eta ** 2 + eta[0, i] ** 2) *
-                                        (s[k] ** 2 + p[k] ** 2) -
-                                        ((eta[0, i]) ** 2) *
-                                        (p[k] ** 2))
+            idx = np.arange(y * d, (y + 1) * d)
+            observe(idx, gain(idx))
         else:
             raise ValueError('The given value for parameter unidimensional ' +
                              'is not a boolean')
+
+        # Prediction step of all the components
+        eta[:, :] = Ht @ eta0
+        Sigma[:, :, :] = Ht @ Sigma0 @ Ht.T + Q
+
+        if self.unidimensional:
+            tau_ = (1 / n_classes) * eta[0, :]
+            lambda_ = np.sqrt(Sigma[:, 0, 0])
+        else:
+            k = np.arange(m) // d
+            tau_ = p[k] * eta[0, :]
+            lambda_ = np.sqrt((Sigma[:, 0, 0] + eta[0, :] ** 2) *
+                              (s[k] ** 2 + p[k] ** 2) -
+                              eta[0, :] ** 2 * p[k] ** 2)
+        tau_ = tau_.reshape((-1, 1))
+        lambda_ = lambda_.reshape((-1, 1))
 
         params_ = {'Ht': Ht,
                    'eta': eta,
@@ -406,41 +396,29 @@ class AMRC(BaseMRC):
             - ``R`` : Observation noise variance of shape (`m`, 1)
         '''
 
-        e1 = np.ones((1, self.order + 1))
-        for i in range(1, self.order + 1):
-            e1[0, i] = 0
         deltat = 1
         variance_init = 0.001
-        Ht = np.identity(self.order + 1)
+        n = self.order + 1
+        Ht = np.identity(n)
         for i in range(self.order):
-            for j in range(i + 1, self.order + 1):
+            for j in range(i + 1, n):
                 Ht[i, j] = pow(deltat, j - i) / math.factorial(j - i)
-        eta0 = np.zeros((self.order + 1, m))
-        eta = np.zeros((self.order + 1, m))
-        Sigma0 = np.zeros((m, self.order + 1, self.order + 1))
-        Sigma = np.zeros((m, self.order + 1, self.order + 1))
-        Q = np.zeros((m, self.order + 1, self.order + 1))
-        R = np.zeros((m, 1))
-        epsilon = np.zeros((m, 1))
+        eta0 = np.zeros((n, m))
+        Sigma0 = np.tile(np.identity(n), (m, 1, 1))
+        Q = np.tile(variance_init * np.identity(n), (m, 1, 1))
+        R = np.full((m, 1), variance_init)
+        epsilon = - eta0[[0], :].T
+        eta = Ht @ eta0
+        Sigma = Ht @ Sigma0 @ Ht.T + Q
 
-        for i in range(m):
-            for j in range(self.order + 1):
-                Sigma0[i, j, j] = 1
-                Q[i, j, j] = variance_init
-            R[i] = variance_init
-            epsilon[i] = - eta0[0, i]
-            eta[:, i] = np.dot(Ht, eta0[:, i])
-            Sigma[i, :, :] = np.dot(np.dot(Ht, Sigma0[i, :, :]),
-                                    np.transpose(Ht)) + Q[i, :, :]
-
-            params_ = {'Ht': Ht,
-                       'eta': eta,
-                       'Sigma': Sigma,
-                       'eta0': eta0,
-                       'Sigma0': Sigma0,
-                       'epsilon': epsilon,
-                       'Q': Q,
-                       'R': R}
+        params_ = {'Ht': Ht,
+                   'eta': eta,
+                   'Sigma': Sigma,
+                   'eta0': eta0,
+                   'Sigma0': Sigma0,
+                   'epsilon': epsilon,
+                   'Q': Q,
+                   'R': R}
         return params_
 
     def minimax_risk(self, x, tau_, lambda_, n_classes):
