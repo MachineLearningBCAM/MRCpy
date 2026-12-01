@@ -266,7 +266,7 @@ class mgce_loss():
 
         # hy_x: [B, C], num_classes: int
         c = hy_x.sum(dim=1)                      # [B] sum per sample
-        zeros = torch.isclose(c, torch.tensor(0., device=hy_x.device))  # [B] boolean mask
+        zeros = torch.isclose(c, torch.zeros_like(c))  # [B] boolean mask
 
         # Handle zero sums
         c = torch.where(zeros, torch.ones_like(c), c)                     # avoid division by zero
@@ -333,7 +333,7 @@ class mgce_loss():
 
         # hy_x: [B, C], num_classes: int
         c = hy_x.sum(dim=1)                      # [B] sum per sample
-        zeros = torch.isclose(c, torch.tensor(0., device=hy_x.device))  # [B] boolean mask
+        zeros = torch.isclose(c, torch.zeros_like(c))  # [B] boolean mask
 
         # Handle zero sums
         c = torch.where(zeros, torch.ones_like(c), c)                     # avoid division by zero
@@ -444,6 +444,9 @@ class mgce_loss():
             psi_beta = torch.clamp((phi_mu + nu.unsqueeze(1)) / beta + 1.0, min=0.0)
             return torch.sum(torch.pow(psi_beta, beta), dim=-1) - 1.0
 
+        if not torch.isfinite(phi_mu).all():
+            raise ValueError("phi_mu contains non-finite values (nan or inf)")
+
         device = phi_mu.device
         beta = torch.tensor(self.beta, dtype=phi_mu.dtype, device=device)
         n_classes = torch.tensor(self.num_classes, dtype=phi_mu.dtype, device=device)
@@ -462,16 +465,22 @@ class mgce_loss():
         # Mask of valid intervals
         if (phi_mu == 0).all().item():
             return nu_1, 0
-        elif torch.any(f1 * f2 > 0):
+        # The endpoints bracket the root (f1 <= 0 <= f2), but when an endpoint
+        # is a root (e.g., equal phi_mu values) rounding can give f1 * f2 > 0:
+        # an endpoint within sqrt(eps) of zero is accepted.
+        tol = torch.finfo(phi_mu.dtype).eps ** 0.5
+        invalid = (f1 * f2 > 0) & (torch.minimum(f1.abs(), f2.abs()) > tol)
+        if torch.any(invalid):
             raise ValueError("Invalid interval for some batch elements")
 
         # Track which elements are already solved
-        done = torch.isclose(f1, torch.tensor(0., device=device)) | \
-               torch.isclose(f2, torch.tensor(0., device=device))
+        zero = torch.zeros((), dtype=phi_mu.dtype, device=device)
+        done = torch.isclose(f1, zero) | \
+               torch.isclose(f2, zero)
 
         # For those, lock nu to the corresponding endpoint
-        nu = torch.where(torch.isclose(f1, torch.tensor(0., device=device)), nu_1,
-              torch.where(torch.isclose(f2, torch.tensor(0., device=device)), nu_2, 0.5 * (nu_1 + nu_2)))
+        nu = torch.where(torch.isclose(f1, zero), nu_1,
+              torch.where(torch.isclose(f2, zero), nu_2, 0.5 * (nu_1 + nu_2)))
 
         iters = 0
         while torch.any(~done & ((nu_2 - nu_1).abs() > tolerance)) and iters < max_iters:
@@ -480,7 +489,7 @@ class mgce_loss():
             f_left = f_batched(nu_1, phi_mu, beta)
 
             # Root check: if f_mid is close to 0, mark as done
-            new_done = torch.isclose(f_mid, torch.tensor(0., device=device))
+            new_done = torch.isclose(f_mid, zero)
             nu = torch.where(new_done & ~done, nu_mid, nu)  # set solution for those
             done = done | new_done
 

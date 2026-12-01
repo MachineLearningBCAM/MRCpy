@@ -278,6 +278,35 @@ class TestPyTorchMGCE(unittest.TestCase):
                 self.assertTrue(torch.allclose(torch.sum(probabilities, dim=1), torch.ones(8), atol=1e-6))
                 self.assertTrue(torch.all(probabilities >= 0))
 
+    def test_mgce_bisection_edge_cases(self):
+        """Test the bisection solver with equal logits, float64 and nan."""
+        C = self.n_classes
+        for beta in [1.02, 1.5, 2.0]:
+            loss_fn = mgce_loss(num_classes=C, beta=beta)
+            for dtype in [torch.float32, torch.float64]:
+                with self.subTest(beta=beta, dtype=dtype):
+                    # Equal logits: the endpoints of the interval are roots,
+                    # up to rounding, and the probabilities are uniform
+                    logits = torch.tensor([[0.3], [2.5], [10.0]],
+                                          dtype=dtype).repeat(1, C)
+                    probabilities = loss_fn.get_probs(logits)
+                    self.assertTrue(torch.allclose(
+                        probabilities,
+                        torch.full_like(probabilities, 1 / C), atol=1e-4))
+
+                    logits = torch.randn(8, C, dtype=dtype) * 5
+                    probabilities = loss_fn.get_probs(logits)
+                    self.assertEqual(probabilities.dtype, dtype)
+                    self.assertTrue(torch.allclose(
+                        probabilities.sum(dim=1),
+                        torch.ones(8, dtype=dtype), atol=1e-4))
+
+            for bad in [float('nan'), float('inf')]:
+                logits = torch.zeros(2, C)
+                logits[0, 1] = bad
+                with self.assertRaises(ValueError):
+                    loss_fn.get_probs(logits)
+
     def test_mgce_vs_softmax_difference(self):
         """Test that MGCE probabilities differ from softmax."""
         clf = self.create_classifier()
