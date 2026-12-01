@@ -178,14 +178,21 @@ class AMRC(BaseMRC):
         Classifier parameters learnt by the minimax risk optimization.
 
     varphi : `float`
-        Value of the :math:`\varphi` function at the current solution.
+        Value of the local approximation of the :math:`\varphi` function
+        at ``mu``.
 
     sample_counter : `int`
         Number of samples processed so far.
 
     params_ : `dict`
         Dictionary storing optimization state including Kalman filter
-        parameters, subgradient approximation matrices, and upper bounds.
+        parameters, the local approximation of :math:`\varphi`, and upper
+        bounds. The approximation has one row per (instance, non-empty
+        label subset :math:`S`), with value
+        :math:`(\sum_{y \in S} \psi(x)^{\mathrm{T}} \mu_y - 1) / |S|`,
+        stored compactly: ``Psi`` (features :math:`\psi(x)` of the
+        instances), ``F_inst`` (instance of each row) and ``F_mask``
+        (label subset of each row).
 
     See Also
     --------
@@ -232,10 +239,6 @@ class AMRC(BaseMRC):
         self.p = np.zeros((self.n_classes, self.W))
         self.sample_counter = 0
         self.params_ = {}
-        if 'one_hot' in phi_kwargs and not phi_kwargs['one_hot']:
-            raise ValueError('AMRC does not support one_hot=False')
-        else:
-            phi_kwargs['one_hot'] = True
         if loss != '0-1':
             raise ValueError('AMRC only support loss=0-1')
         super().__init__(loss=loss,
@@ -244,17 +247,22 @@ class AMRC(BaseMRC):
                          fit_intercept=fit_intercept,
                          phi=phi, **phi_kwargs)
 
-    def tracking(self, feature, y, p, s):
+    def tracking(self, psi, y, p, s):
         '''
         Track uncertainty sets over time.
 
         This function obtains mean vector estimates and confidence vectors
         by updating the Kalman filter state with a new observation.
+        The components are ordered by label blocks: component
+        :math:`i = k d + j` corresponds to feature :math:`j` of label
+        :math:`k`, and its observation is the component of
+        :math:`\\Phi(x, y)`, i.e., :math:`\\psi_j(x)` if :math:`k = y`
+        and 0 otherwise.
 
         Parameters
         ----------
-        feature : `array`-like of shape (1, `m`)
-            Feature vector for the current sample.
+        psi : `array`-like of shape (1, `d`)
+            Features :math:`\\psi(x)` of the current sample.
 
         y : `int`
             Label of the current sample.
@@ -293,76 +301,69 @@ class AMRC(BaseMRC):
         e1 = np.zeros((1, self.order + 1))
         e1[0, 0] = 1
 
-        m = len(feature[0])
         n_classes = len(p)
-        d = m / n_classes
+        d = psi.shape[1]
+        m = n_classes * d
         alpha = 0.3
         tau_ = np.zeros((m, 1))
         lambda_ = np.zeros((m, 1))
+
+        def obs(i):
+            # Component i of Phi(x, y)
+            return psi[0, i % d] if i // d == y else 0.
+
+        def gain(i):
+            # Update of the noise variance R and Kalman gain of feature i
+            aa = alpha * R[i, 0] + (1 - alpha) * \
+                (np.dot(epsilon[i], epsilon[i]) +
+                 np.dot(np.dot(e1, Sigma[i, :, :]), np.transpose(e1)))
+            R[i] = aa[0]
+            a = (np.dot(Sigma[i, :, :], np.transpose(e1)))
+            b = np.dot(np.dot(e1, Sigma[i, :, :]),
+                       np.transpose(e1)) + R[i, :]
+            return a / b
+
+        def observe(i, K):
+            # Kalman update of feature i with its observation and gain K
+            innovation = obs(i) - eta[0, i]
+            eta0[:, i] = eta[:, i] + np.transpose(K[:] * innovation)
+            Sigma0[i, :, :] = np.dot((np.identity(self.order + 1) -
+                                      np.dot(K, e1)), Sigma[i, :, :])
+            Q[i, :, :] = alpha * Q[i, :, :] + (1 - alpha) * \
+                np.dot(innovation * innovation * K, np.transpose(K))
+            epsilon[i] = obs(i) - eta0[0, i]
+
+        def predict(i):
+            # Prediction step of feature i
+            eta[:, i] = np.dot(Ht, eta0[:, i])
+            Sigma[i, :, :] = np.dot(np.dot(Ht, Sigma0[i, :, :]),
+                                    np.transpose(Ht)) + Q[i, :, :]
+
         if self.unidimensional:
-            KK = np.zeros((m, 1))
+            # Unidimensional adaptation: a single rate of change, i.e., the
+            # same gain (mean over components) for all the components, each
+            # observing its component of Phi(x, y) (zero outside the block
+            # of y)
+            K = np.mean([gain(i) for i in range(m)]) * \
+                np.ones((self.order + 1, 1))
             for i in range(m):
-                innovation = feature[0, i] - eta[0, i]
-                aa = alpha * R[i, 0] + (1 - alpha) * \
-                    (np.dot(epsilon[i], epsilon[i]) +
-                     np.dot(np.dot(e1, Sigma[i, :, :]), np.transpose(e1)))
-                R[i] = aa[0]
-                a = (np.dot(Sigma[i, :, :], np.transpose(e1)))
-                b = np.dot(np.dot(e1, Sigma[i, :, :]), np.transpose(e1)) + \
-                    R[i, :]
-                KK[i] = a / b
-            K = np.mean(KK)
-            for i in range(m):
-                eta0[:, i] = eta[:, i] + K * innovation
-                Sigma0[i, :, :] = np.dot((np.identity(self.order + 1) -
-                                          np.dot(K, e1)), Sigma[i, :, :])
-                Q[i, :, :] = alpha * Q[i, :, :] + (1 - alpha) * \
-                    np.dot(innovation * innovation * K, np.transpose(K))
-                epsilon[i] = feature[0, i] - eta0[0, i]
-                eta[:, i] = np.dot(Ht, eta0[:, i])
-                Sigma[i, :, :] = np.dot(np.dot(Ht, Sigma0[i, :, :]),
-                                        np.transpose(Ht)) + Q[i, :, :]
+                observe(i, K)
+                predict(i)
                 tau_[i, 0] = (1 / n_classes) * eta[0, i]
-                lmb_eta = np.sqrt(Sigma[i, 0, 0])
-                lambda_[i, 0] = np.mean(lmb_eta)
+                lambda_[i, 0] = np.sqrt(Sigma[i, 0, 0])
         elif not self.unidimensional:
+            # Only the block of label y is observed; the others are predicted
             for i in range(m):
-                if i > y * d - 1 and i < (y + 1) * d + 1:
-                    innovation = feature[0, i] - eta[0, i]
-                    aa = alpha * R[i, 0] + (1 - alpha) * \
-                        (np.dot(epsilon[i], epsilon[i]) +
-                         np.dot(np.dot(e1, Sigma[i, :, :]), np.transpose(e1)))
-                    R[i] = aa[0]
-                    a = (np.dot(Sigma[i, :, :], np.transpose(e1)))
-                    b = np.dot(np.dot(e1, Sigma[i, :, :]),
-                               np.transpose(e1)) + R[i, :]
-                    K = a / b
-                    eta0[:, i] = eta[:, i] + np.transpose(K[:] * innovation)
-                    Sigma0[i, :, :] = np.dot((np.identity(self.order + 1) -
-                                              np.dot(K, e1)), Sigma[i, :, :])
-                    Q[i, :, :] = alpha * Q[i, :, :] + (1 - alpha) * \
-                        np.dot(innovation * innovation * K, np.transpose(K))
-                    epsilon[i] = feature[0, i] - eta0[0, i]
-                    eta[:, i] = np.dot(Ht, eta0[:, i])
-                    Sigma[i, :, :] = np.dot(np.dot(Ht, Sigma0[i, :, :]),
-                                            np.transpose(Ht)) + Q[i, :, :]
-                    tau_[i, 0] = p[y] * eta[0, i]
-                    lmb_eta = np.sqrt(Sigma[i, 0, 0])
-                    lambda_[i, 0] = np.sqrt((lmb_eta ** 2 + eta[0, i] ** 2) *
-                                            (s[y] ** 2 + p[y] ** 2) -
-                                            ((eta[0, i]) ** 2) *
-                                            (p[y] ** 2))
-                else:
-                    eta[:, i] = np.dot(Ht, eta0[:, i])
-                    Sigma[i, :, :] = np.dot(np.dot(Ht, Sigma0[i, :, :]),
-                                            np.transpose(Ht)) + Q[i, :, :]
-                    tau_[i, 0] = (p[int((i) / d)]) * eta[0, i]
-                    lmb_eta = np.sqrt(Sigma[i, 0, 0])
-                    lambda_[i, 0] = np.sqrt((lmb_eta ** 2 + eta[0, i] ** 2) *
-                                            (s[int((i) / d)] ** 2 +
-                                             p[int((i) / d)] ** 2) -
-                                            ((eta[0, i]) ** 2) *
-                                            (p[int((i) / d)] ** 2))
+                k = i // d
+                if k == y:
+                    observe(i, gain(i))
+                predict(i)
+                tau_[i, 0] = p[k] * eta[0, i]
+                lmb_eta = np.sqrt(Sigma[i, 0, 0])
+                lambda_[i, 0] = np.sqrt((lmb_eta ** 2 + eta[0, i] ** 2) *
+                                        (s[k] ** 2 + p[k] ** 2) -
+                                        ((eta[0, i]) ** 2) *
+                                        (p[k] ** 2))
         else:
             raise ValueError('The given value for parameter unidimensional ' +
                              'is not a boolean')
@@ -475,61 +476,43 @@ class AMRC(BaseMRC):
         self.tau_ = check_array(tau_, accept_sparse=True, ensure_2d=False)
         self.lambda_ = check_array(lambda_, accept_sparse=True,
                                    ensure_2d=False)
-        F = self.params_['F']
-        h = self.params_['h']
+
+        # Add the rows of the new instance to the local approximation of
+        # varphi: one row per non-empty label subset S, stored compactly as
+        # (instance index, label mask). Row value at mu: (sum_{y in S}
+        # psi(x) mu_y - 1) / |S|.
+        psi = self.compute_features(x.reshape((1, -1)))
+        Psi = np.vstack((self.params_['Psi'], psi))
+        masks = self._label_subsets(n_classes)
+        F_inst = np.concatenate((self.params_['F_inst'],
+                                 np.full(len(masks), Psi.shape[0] - 1)))
+        F_mask = np.vstack((self.params_['F_mask'], masks))
+        self.params_['Psi'] = Psi
+        self.params_['F_inst'] = F_inst
+        self.params_['F_mask'] = F_mask
+
         theta = 1
         theta0 = 1
         muaux = self.mu
         R_Ut = 0
-        M = np.zeros((n_classes, len(self.mu)))
-        for j in range(n_classes):
-            M[j, :] = self.phi.eval_xy(x.reshape((1, -1)), [j])
-        for j in range(n_classes):
-            aux = list(itertools.combinations([*range(n_classes)],
-                                              j + 1))
-            for k in range(np.size(aux, 0)):
-                idx = np.zeros((1, n_classes))
-                a = aux[k]
-                for mm in range(len(a)):
-                    idx[0, a[mm]] = 1
-                a = (np.dot(idx, M)) / (j + 1)
-                b = np.size(F, 0)
-                F2 = np.zeros((b + 1, len(self.mu)))
-                h2 = np.zeros((b + 1, 1))
-                for mm in range(b):
-                    for jj in range(len(self.mu)):
-                        F2[mm, jj] = F[mm, jj]
-                    h2[mm, :] = h[mm, :]
-                F2[-1, :] = a
-                b = -1 / (j + 1)
-                h2[-1, 0] = b
-                F = F2
-                h = h2
-        if self.sample_counter == 0:
-            F = np.delete(F, 0, 0)
-            h = np.delete(h, 0, 0)
-        v = np.dot(F, muaux) + h
-        varphi = max(v)[0]
+        v = self._varphi_rows(muaux)
+        varphi = np.max(v)
         regularization = sum(self.lambda_ * abs(muaux))
         R_Ut_best_value = 1 - np.dot(np.transpose(self.tau_), muaux)[0] + \
             varphi + regularization
-        F_count = np.zeros((len(F[:, 0]), 1))
+        F_count = np.zeros(len(F_inst))
         for i in range(self.max_iters):
             muaux = self.params_['w'] + theta * ((1 / theta0) - 1) * \
                 (self.params_['w'] - self.params_['w0'])
-            v = np.dot(F, muaux) + h
-            varphi = max(v)[0]
-            idx_mv = np.where(v == varphi)
-            if len(idx_mv[0]) > 1:
-                fi = F[[idx_mv[0][0]], :]
-                F_count[[idx_mv[0][0]]] = F_count[[idx_mv[0][0]]] + 1
-            else:
-                fi = F[idx_mv[0], :]
-                F_count[idx_mv[0]] = F_count[idx_mv[0]] + 1
+            v = self._varphi_rows(muaux)
+            r = np.argmax(v)
+            varphi = v[r]
+            F_count[r] = F_count[r] + 1
             subgradient_regularization = np.multiply(self.lambda_,
                                                      np.sign(muaux))
             regularization = np.sum(np.multiply(self.lambda_, np.abs(muaux)))
-            g = - self.tau_ + np.transpose(fi) + subgradient_regularization
+            g = - self.tau_ + self._varphi_subgradient(r) + \
+                subgradient_regularization
             theta0 = theta
             theta = 2 / (i + 2)
             alpha = 1 / ((i + 2) ** (3 / 2))
@@ -540,8 +523,7 @@ class AMRC(BaseMRC):
             if R_Ut < R_Ut_best_value:
                 R_Ut_best_value = R_Ut
                 self.mu = muaux
-        v = np.dot(F, muaux) + h
-        varphi = max(v)[0]
+        varphi = np.max(self._varphi_rows(self.params_['w']))
         regularization = np.sum(np.multiply(self.lambda_,
                                             np.abs(self.params_['w'])))
         R_Ut = 1 - np.dot(np.transpose(self.tau_), self.params_['w'])[0] + \
@@ -549,26 +531,72 @@ class AMRC(BaseMRC):
         if R_Ut < R_Ut_best_value:
             R_Ut_best_value = R_Ut
             self.mu = self.params_['w']
-        if len(F[:, 0]) > self.N:
-            idx_F_count = np.where(F_count == 0)
-            if len(idx_F_count) > len(F[:, 0]) - self.N:
-                for j in range(len(idx_F_count[0]) - self.N):
-                    t = len(idx_F_count[0]) - 1 - j
-                    F = np.delete(F, idx_F_count[0][t], idx_F_count[1][t])
-                    h = np.delete(h, idx_F_count[0][t], 0)
-            else:
-                for j in range(len(idx_F_count[0]) - len(F[:, 0]) +
-                               self.N):
-                    t = len(idx_F_count[0]) - 1 - j
-                    F = np.delete(F, idx_F_count[0][t], idx_F_count[1][t])
-                    h = np.delete(h, idx_F_count[0][t], 0)
+
+        # varphi at the returned mu (used for the predictions)
+        varphi = np.max(self._varphi_rows(self.mu))
+
+        # Keep at most N rows: delete the oldest rows that never attained
+        # the maximum in the iterations
+        n_rows = len(F_inst)
+        if n_rows > self.N:
+            unused = np.where(F_count == 0)[0]
+            n_del = min(len(unused), n_rows - self.N)
+            if n_del > 0:
+                self._delete_rows(unused[:n_del])
         self.is_fitted_ = True
         self.varphi = varphi
-        self.params_['R_Ut'] = R_Ut
-        self.params_['sum_R_Ut'] = self.params_['sum_R_Ut'] + R_Ut
-        self.params_['F'] = F
-        self.params_['h'] = h
+        R_Ut_best_value = float(np.squeeze(R_Ut_best_value))
+        self.params_['R_Ut'] = R_Ut_best_value
+        self.params_['sum_R_Ut'] = self.params_['sum_R_Ut'] + R_Ut_best_value
         return self
+
+    @staticmethod
+    def _label_subsets(n_classes):
+        '''
+        Boolean masks of all the non-empty label subsets, of shape
+        (2^`n_classes` - 1, `n_classes`), ordered by size and then
+        lexicographically.
+        '''
+        masks = []
+        for size in range(1, n_classes + 1):
+            for subset in itertools.combinations(range(n_classes), size):
+                mask = np.zeros(n_classes, dtype=bool)
+                mask[list(subset)] = True
+                masks.append(mask)
+        return np.array(masks)
+
+    def _varphi_rows(self, mu):
+        '''
+        Values of the rows of the local approximation of varphi at `mu`
+        (flat, of length `m`), as an array of shape (n_rows,).
+        '''
+        F_mask = self.params_['F_mask']
+        scores = self.params_['Psi'] @ mu.reshape(self.n_classes, -1).T
+        sizes = F_mask.sum(axis=1)
+        return np.sum(scores[self.params_['F_inst']] * F_mask, axis=1) / \
+            sizes - 1 / sizes
+
+    def _varphi_subgradient(self, r):
+        '''
+        Subgradient of row `r` of the local approximation of varphi,
+        of shape (`m`, 1).
+        '''
+        mask = self.params_['F_mask'][r]
+        psi = self.params_['Psi'][self.params_['F_inst'][r]]
+        return (np.outer(mask, psi) / mask.sum()).reshape((-1, 1))
+
+    def _delete_rows(self, rows):
+        '''
+        Delete the given rows of the local approximation of varphi and the
+        instances that are no longer referenced.
+        '''
+        keep = np.ones(len(self.params_['F_inst']), dtype=bool)
+        keep[rows] = False
+        F_inst = self.params_['F_inst'][keep]
+        used, F_inst = np.unique(F_inst, return_inverse=True)
+        self.params_['Psi'] = self.params_['Psi'][used]
+        self.params_['F_inst'] = F_inst
+        self.params_['F_mask'] = self.params_['F_mask'][keep]
 
     def fit(self, x, y, X_=None):
         '''
@@ -620,13 +648,19 @@ class AMRC(BaseMRC):
             # Each time we call phi.fit the random weights in random fourier
             # featurees change
             self.phi.fit(x.reshape((1, -1)), [y])
-            m = self.phi.len_
+
+            # Length m = n_classes * d of the parameters, one block of
+            # length d (number of features psi(x)) per label
+            d = self.compute_features(x.reshape((1, -1))).shape[1]
+            m = self.n_classes * d
 
             # Initialize classifier parameter, upper bounds vector, and matrix
             # and vector that are used to obtain local approximations of
             # varphi function
-            self.params_['F'] = np.zeros((1, m))
-            self.params_['h'] = np.zeros((1, 1))
+            self.params_['Psi'] = np.zeros((0, d))
+            self.params_['F_inst'] = np.zeros(0, dtype=int)
+            self.params_['F_mask'] = np.zeros((0, self.n_classes),
+                                              dtype=bool)
             self.mu = np.zeros((m, 1))
             self.params_['w'] = np.zeros((m, 1))
             self.params_['w0'] = np.zeros((m, 1))
@@ -651,12 +685,12 @@ class AMRC(BaseMRC):
             else:
                 s[i] = 0
 
-        # Feature vector
-        feature = self.phi.eval_xy(x.reshape((1, -1)), [y])
+        # Features psi(x) of the instance
+        psi = self.compute_features(x.reshape((1, -1)))
 
         # Update mean vector estimate and confidence vector
         tau_, lambda_, params_ = \
-            self.tracking(feature, y, self.p[:, sample_idx], s)
+            self.tracking(psi, y, self.p[:, sample_idx], s)
 
         self.params_ = {**self.params_, **params_}
 
@@ -723,20 +757,13 @@ class AMRC(BaseMRC):
             the predictions for each class.
         '''
 
-        M = np.zeros((self.n_classes, len(self.mu)))
-        c = np.zeros(self.n_classes)
-        for j in range(self.n_classes):
-            M[j, :] = self.phi.eval_xy(x.reshape((1, -1)), [j])
-        for j in range(self.n_classes):
-            c[j] = max([np.dot(M[j, :], self.mu)[0] - self.varphi, 0])
-        cx = sum(c)
-        h = np.zeros(self.n_classes)
-        for j in range(self.n_classes):
-            if cx == 0:
-                h[j] = 1 / self.n_classes
-            else:
-                h[j] = c[j] / cx
-        return h
+        psi = self.compute_features(x.reshape((1, -1)))
+        scores = (psi @ self.mu.reshape(self.n_classes, -1).T)[0]
+        c = np.maximum(scores - self.varphi, 0)
+        cx = np.sum(c)
+        if cx == 0:
+            return np.full(self.n_classes, 1 / self.n_classes)
+        return c / cx
 
     def get_upper_bound(self):
         '''
