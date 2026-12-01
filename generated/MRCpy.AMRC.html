@@ -568,12 +568,19 @@ can be found in the corresponding documentation.</p>
 </dd>
 <dt><strong>mu</strong><span class="classifier"><a class="reference external" href="https://docs.python.org/3/library/array.html#module-array" title="(in Python v3.15)"><code class="xref py py-obj docutils literal notranslate"><span class="pre">array</span></code></a>-like of shape (<code class="xref py py-obj docutils literal notranslate"><span class="pre">m</span></code>, 1)</span></dt><dd><p>Classifier parameters learnt by the minimax risk optimization.</p>
 </dd>
-<dt><strong>varphi</strong><span class="classifier"><a class="reference external" href="https://docs.python.org/3/builtins/functions.html#float" title="(in Python v3.15)"><code class="xref py py-obj docutils literal notranslate"><span class="pre">float</span></code></a></span></dt><dd><p>Value of the <span class="math notranslate nohighlight">\(\varphi\)</span> function at the current solution.</p>
+<dt><strong>varphi</strong><span class="classifier"><a class="reference external" href="https://docs.python.org/3/builtins/functions.html#float" title="(in Python v3.15)"><code class="xref py py-obj docutils literal notranslate"><span class="pre">float</span></code></a></span></dt><dd><p>Value of the local approximation of the <span class="math notranslate nohighlight">\(\varphi\)</span> function
+at <code class="docutils literal notranslate"><span class="pre">mu</span></code>.</p>
 </dd>
 <dt><strong>sample_counter</strong><span class="classifier"><a class="reference external" href="https://docs.python.org/3/builtins/functions.html#int" title="(in Python v3.15)"><code class="xref py py-obj docutils literal notranslate"><span class="pre">int</span></code></a></span></dt><dd><p>Number of samples processed so far.</p>
 </dd>
 <dt><strong>params_</strong><span class="classifier"><a class="reference external" href="https://docs.python.org/3/builtins/stdtypes.html#dict" title="(in Python v3.15)"><code class="xref py py-obj docutils literal notranslate"><span class="pre">dict</span></code></a></span></dt><dd><p>Dictionary storing optimization state including Kalman filter
-parameters, subgradient approximation matrices, and upper bounds.</p>
+parameters, the local approximation of <span class="math notranslate nohighlight">\(\varphi\)</span>, and upper
+bounds. The approximation has one row per (instance, non-empty
+label subset <span class="math notranslate nohighlight">\(S\)</span>), with value
+<span class="math notranslate nohighlight">\((\sum_{y \in S} \psi(x)^{\mathrm{T}} \mu_y - 1) / |S|\)</span>,
+stored compactly: <code class="docutils literal notranslate"><span class="pre">Psi</span></code> (features <span class="math notranslate nohighlight">\(\psi(x)\)</span> of the
+instances), <code class="docutils literal notranslate"><span class="pre">F_inst</span></code> (instance of each row) and <code class="docutils literal notranslate"><span class="pre">F_mask</span></code>
+(label subset of each row).</p>
 </dd>
 </dl>
 </dd>
