@@ -475,61 +475,43 @@ class AMRC(BaseMRC):
         self.tau_ = check_array(tau_, accept_sparse=True, ensure_2d=False)
         self.lambda_ = check_array(lambda_, accept_sparse=True,
                                    ensure_2d=False)
-        F = self.params_['F']
-        h = self.params_['h']
+
+        # Add the rows of the new instance to the local approximation of
+        # varphi: one row per non-empty label subset S, stored compactly as
+        # (instance index, label mask). Row value at mu: (sum_{y in S}
+        # psi(x) mu_y - 1) / |S|.
+        psi = self.compute_features(x.reshape((1, -1)))
+        Psi = np.vstack((self.params_['Psi'], psi))
+        masks = self._label_subsets(n_classes)
+        F_inst = np.concatenate((self.params_['F_inst'],
+                                 np.full(len(masks), Psi.shape[0] - 1)))
+        F_mask = np.vstack((self.params_['F_mask'], masks))
+        self.params_['Psi'] = Psi
+        self.params_['F_inst'] = F_inst
+        self.params_['F_mask'] = F_mask
+
         theta = 1
         theta0 = 1
         muaux = self.mu
         R_Ut = 0
-        M = np.zeros((n_classes, len(self.mu)))
-        for j in range(n_classes):
-            M[j, :] = self.phi.eval_xy(x.reshape((1, -1)), [j])
-        for j in range(n_classes):
-            aux = list(itertools.combinations([*range(n_classes)],
-                                              j + 1))
-            for k in range(np.size(aux, 0)):
-                idx = np.zeros((1, n_classes))
-                a = aux[k]
-                for mm in range(len(a)):
-                    idx[0, a[mm]] = 1
-                a = (np.dot(idx, M)) / (j + 1)
-                b = np.size(F, 0)
-                F2 = np.zeros((b + 1, len(self.mu)))
-                h2 = np.zeros((b + 1, 1))
-                for mm in range(b):
-                    for jj in range(len(self.mu)):
-                        F2[mm, jj] = F[mm, jj]
-                    h2[mm, :] = h[mm, :]
-                F2[-1, :] = a
-                b = -1 / (j + 1)
-                h2[-1, 0] = b
-                F = F2
-                h = h2
-        if self.sample_counter == 0:
-            F = np.delete(F, 0, 0)
-            h = np.delete(h, 0, 0)
-        v = np.dot(F, muaux) + h
-        varphi = max(v)[0]
+        v = self._varphi_rows(muaux)
+        varphi = np.max(v)
         regularization = sum(self.lambda_ * abs(muaux))
         R_Ut_best_value = 1 - np.dot(np.transpose(self.tau_), muaux)[0] + \
             varphi + regularization
-        F_count = np.zeros((len(F[:, 0]), 1))
+        F_count = np.zeros(len(F_inst))
         for i in range(self.max_iters):
             muaux = self.params_['w'] + theta * ((1 / theta0) - 1) * \
                 (self.params_['w'] - self.params_['w0'])
-            v = np.dot(F, muaux) + h
-            varphi = max(v)[0]
-            idx_mv = np.where(v == varphi)
-            if len(idx_mv[0]) > 1:
-                fi = F[[idx_mv[0][0]], :]
-                F_count[[idx_mv[0][0]]] = F_count[[idx_mv[0][0]]] + 1
-            else:
-                fi = F[idx_mv[0], :]
-                F_count[idx_mv[0]] = F_count[idx_mv[0]] + 1
+            v = self._varphi_rows(muaux)
+            r = np.argmax(v)
+            varphi = v[r]
+            F_count[r] = F_count[r] + 1
             subgradient_regularization = np.multiply(self.lambda_,
                                                      np.sign(muaux))
             regularization = np.sum(np.multiply(self.lambda_, np.abs(muaux)))
-            g = - self.tau_ + np.transpose(fi) + subgradient_regularization
+            g = - self.tau_ + self._varphi_subgradient(r) + \
+                subgradient_regularization
             theta0 = theta
             theta = 2 / (i + 2)
             alpha = 1 / ((i + 2) ** (3 / 2))
@@ -540,8 +522,7 @@ class AMRC(BaseMRC):
             if R_Ut < R_Ut_best_value:
                 R_Ut_best_value = R_Ut
                 self.mu = muaux
-        v = np.dot(F, muaux) + h
-        varphi = max(v)[0]
+        varphi = np.max(self._varphi_rows(muaux))
         regularization = np.sum(np.multiply(self.lambda_,
                                             np.abs(self.params_['w'])))
         R_Ut = 1 - np.dot(np.transpose(self.tau_), self.params_['w'])[0] + \
@@ -549,26 +530,68 @@ class AMRC(BaseMRC):
         if R_Ut < R_Ut_best_value:
             R_Ut_best_value = R_Ut
             self.mu = self.params_['w']
-        if len(F[:, 0]) > self.N:
-            idx_F_count = np.where(F_count == 0)
-            if len(idx_F_count) > len(F[:, 0]) - self.N:
-                for j in range(len(idx_F_count[0]) - self.N):
-                    t = len(idx_F_count[0]) - 1 - j
-                    F = np.delete(F, idx_F_count[0][t], idx_F_count[1][t])
-                    h = np.delete(h, idx_F_count[0][t], 0)
+        n_rows = len(F_inst)
+        if n_rows > self.N:
+            unused = np.where(F_count == 0)[0]
+            if 2 > n_rows - self.N:
+                n_del = len(unused) - self.N
             else:
-                for j in range(len(idx_F_count[0]) - len(F[:, 0]) +
-                               self.N):
-                    t = len(idx_F_count[0]) - 1 - j
-                    F = np.delete(F, idx_F_count[0][t], idx_F_count[1][t])
-                    h = np.delete(h, idx_F_count[0][t], 0)
+                n_del = len(unused) - n_rows + self.N
+            if n_del > 0:
+                self._delete_rows(unused[len(unused) - n_del:])
         self.is_fitted_ = True
         self.varphi = varphi
         self.params_['R_Ut'] = R_Ut
         self.params_['sum_R_Ut'] = self.params_['sum_R_Ut'] + R_Ut
-        self.params_['F'] = F
-        self.params_['h'] = h
         return self
+
+    @staticmethod
+    def _label_subsets(n_classes):
+        '''
+        Boolean masks of all the non-empty label subsets, of shape
+        (2^`n_classes` - 1, `n_classes`), ordered by size and then
+        lexicographically.
+        '''
+        masks = []
+        for size in range(1, n_classes + 1):
+            for subset in itertools.combinations(range(n_classes), size):
+                mask = np.zeros(n_classes, dtype=bool)
+                mask[list(subset)] = True
+                masks.append(mask)
+        return np.array(masks)
+
+    def _varphi_rows(self, mu):
+        '''
+        Values of the rows of the local approximation of varphi at `mu`
+        (flat, of length `m`), as an array of shape (n_rows,).
+        '''
+        F_mask = self.params_['F_mask']
+        scores = self.params_['Psi'] @ mu.reshape(self.n_classes, -1).T
+        sizes = F_mask.sum(axis=1)
+        return np.sum(scores[self.params_['F_inst']] * F_mask, axis=1) / \
+            sizes - 1 / sizes
+
+    def _varphi_subgradient(self, r):
+        '''
+        Subgradient of row `r` of the local approximation of varphi,
+        of shape (`m`, 1).
+        '''
+        mask = self.params_['F_mask'][r]
+        psi = self.params_['Psi'][self.params_['F_inst'][r]]
+        return (np.outer(mask, psi) / mask.sum()).reshape((-1, 1))
+
+    def _delete_rows(self, rows):
+        '''
+        Delete the given rows of the local approximation of varphi and the
+        instances that are no longer referenced.
+        '''
+        keep = np.ones(len(self.params_['F_inst']), dtype=bool)
+        keep[rows] = False
+        F_inst = self.params_['F_inst'][keep]
+        used, F_inst = np.unique(F_inst, return_inverse=True)
+        self.params_['Psi'] = self.params_['Psi'][used]
+        self.params_['F_inst'] = F_inst
+        self.params_['F_mask'] = self.params_['F_mask'][keep]
 
     def fit(self, x, y, X_=None):
         '''
@@ -625,8 +648,10 @@ class AMRC(BaseMRC):
             # Initialize classifier parameter, upper bounds vector, and matrix
             # and vector that are used to obtain local approximations of
             # varphi function
-            self.params_['F'] = np.zeros((1, m))
-            self.params_['h'] = np.zeros((1, 1))
+            self.params_['Psi'] = np.zeros((0, m // self.n_classes))
+            self.params_['F_inst'] = np.zeros(0, dtype=int)
+            self.params_['F_mask'] = np.zeros((0, self.n_classes),
+                                              dtype=bool)
             self.mu = np.zeros((m, 1))
             self.params_['w'] = np.zeros((m, 1))
             self.params_['w0'] = np.zeros((m, 1))
@@ -651,8 +676,11 @@ class AMRC(BaseMRC):
             else:
                 s[i] = 0
 
-        # Feature vector
-        feature = self.phi.eval_xy(x.reshape((1, -1)), [y])
+        # Feature vector Phi(x, y): psi(x) in the block of label y
+        psi = self.compute_features(x.reshape((1, -1)))
+        feature = np.zeros((self.n_classes, psi.shape[1]))
+        feature[y, :] = psi[0, :]
+        feature = feature.reshape((1, -1))
 
         # Update mean vector estimate and confidence vector
         tau_, lambda_, params_ = \
@@ -723,20 +751,13 @@ class AMRC(BaseMRC):
             the predictions for each class.
         '''
 
-        M = np.zeros((self.n_classes, len(self.mu)))
-        c = np.zeros(self.n_classes)
-        for j in range(self.n_classes):
-            M[j, :] = self.phi.eval_xy(x.reshape((1, -1)), [j])
-        for j in range(self.n_classes):
-            c[j] = max([np.dot(M[j, :], self.mu)[0] - self.varphi, 0])
-        cx = sum(c)
-        h = np.zeros(self.n_classes)
-        for j in range(self.n_classes):
-            if cx == 0:
-                h[j] = 1 / self.n_classes
-            else:
-                h[j] = c[j] / cx
-        return h
+        psi = self.compute_features(x.reshape((1, -1)))
+        scores = (psi @ self.mu.reshape(self.n_classes, -1).T)[0]
+        c = np.maximum(scores - self.varphi, 0)
+        cx = np.sum(c)
+        if cx == 0:
+            return np.full(self.n_classes, 1 / self.n_classes)
+        return c / cx
 
     def get_upper_bound(self):
         '''
